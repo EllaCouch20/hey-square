@@ -1,0 +1,6 @@
+/target
+/CACHE
+/.cargo/config.toml
+/.env
+*.p8
+.DS_Store

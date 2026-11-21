@@ -1,0 +1,72 @@
+[package]
+name = "hey-square"
+version = "0.1.0"
+edition = "2024"
+default-run = "hey-square"
+description = "Hey, Square! — photo sharing with your people. Be there or be square."
+
+[dependencies]
+ramp = { package = "ramp2", path = "../ramp" }
+chk = { path = "../chk", features = ["pelican_ui"] }
+pelican_ui = { path = "../pelican_ui" }
+ptsd = { package = "ptsd2", path = "../ptsd" }
+prism = { package = "prism2", path = "../prism" }
+include_dir = "0.7.4"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1.16", features = ["v4"] }
+
+[patch.crates-io]
+maverick_os = { path = "../maverick_os" }
+prism2 = { path = "../prism" }
+ramp2 = { path = "../ramp" }
+ramp-winit = { path = "../winit" }
+wgpu_prism = { path = "../wgpu_prism" }
+
+[lib]
+name = "main"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[profile.dev.package.swash]
+opt-level = 3
+[profile.dev.package.skrifa]
+opt-level = 3
+[profile.dev.package.read-fonts]
+opt-level = 3
+[profile.dev.package.zeno]
+opt-level = 3
+[profile.dev.package.yazi]
+opt-level = 3
+[profile.dev.package.fontdue]
+opt-level = 3
+[profile.dev.package.ttf-parser]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+
+[package.metadata.piston.ios]
+team = "RYYG6X8WK7"
+bundle_id = "org.ramp.hey-square"
+minimum_os = "17.0"
+info_plist = "ios/Info.plist"
+resources = ["ios/HeySquareLaunchScreen.storyboard", "ios/HeySquareLaunchWordmark.png"]
+build_number = "2"
+
+[package.metadata.piston.macos]
+team = "RYYG6X8WK7"
+info_plist = "macos/Info.plist"
+resources = ["macos/AppIcon.icns"]
+
+[package.metadata.piston.developer]
+team = "RYYG6X8WK7"
+identity = "023c8a09189d12e0755e224a9e8a6af15b21186758aef12e65b0231757dd3bdee0"
+
+[package.metadata.piston.notifications]
+enabled = false
