@@ -60,7 +60,7 @@ minimum_os = "17.0"
 info_plist = "ios/Info.plist"
 entitlements = "ios/HeySquare.entitlements"
 resources = ["ios/HeySquareLaunchScreen.storyboard", "ios/HeySquareLaunchWordmark.png"]
-build_number = "5"
+build_number = "6"
 
 [package.metadata.piston.macos]
 team = "RYYG6X8WK7"
@@ -76,6 +76,6 @@ enabled = false
 
 [package.metadata.piston.testflight]
 app_id = "6837790158"
-version = "0.1.0"
-build_number = "5"
-state = "complete"
+version = "1.0.1"
+build_number = "6"
+state = "uploaded"

@@ -36,7 +36,7 @@ impl App for HeySquare {
         Invitation::parse(url)?;
         let url = url.to_string();
         Some(Action::run("Join party", move |ctx| {
-            HeySquare::join(ctx, &[Value::String(url.clone())])
+            HeySquare::join(ctx, &[Value::Text(url.clone())])
         }))
     }
 }
@@ -111,7 +111,7 @@ impl HeySquare {
 
     pub fn invitation_validator() -> ValidateFn {
         Rc::new(|value| {
-            let Value::String(link) = value else {return Err("Use a Party invitation.".into());};
+            let Value::Text(link) = value else {return Err("Use a Party invitation.".into());};
             Invitation::parse(link).map(|_| ())
                 .ok_or_else(|| "Use a Hey, Square! Party invitation.".into())
         })
@@ -125,11 +125,11 @@ impl HeySquare {
             "Invitation", true,
             vec![Action::Paste, Action::open("Scan QR Code", "qr_code", scan)],
             Some(HeySquare::invitation_validator()),
-        ), Value::String(String::new()))])], "Join", HeySquare::join)
+        ), Value::Text(String::new()))])], "Join", HeySquare::join)
     }
 
     pub fn join(ctx: &Context, values: &[Value]) -> Result<Outcome, String> {
-        let Some(Value::String(link)) = values.first() else {
+        let Some(Value::Text(link)) = values.first() else {
             return Err("Use a Hey, Square! Party invitation.".into());
         };
         let invitation = Invitation::parse(link)
@@ -190,7 +190,7 @@ impl HeySquare {
                 Item::Edit(Get::avatar("Party photo", "group", None), Some(photo).into()),
                 Item::Display(Display::actions(actions)),
                 Item::Edit(Get::string("Party name", true, vec![], Some(Rc::new(|value| {
-                    if let Value::String(name) = value && name.trim().chars().count() > 80 {
+                    if let Value::Text(name) = value && name.trim().chars().count() > 80 {
                         return Err("Use 80 characters or fewer.".into());
                     }
                     Ok(())
@@ -213,7 +213,7 @@ impl HeySquare {
                     party.clone().send(PartyAction::SetPhoto(photo)).pending().clone()?;
                 }
             }
-            if let Some(Value::String(title)) = values.get(1) && title.trim() != saved.title {
+            if let Some(Value::Text(title)) = values.get(1) && title.trim() != saved.title {
                 party.clone().send(PartyAction::Rename(title.clone())).pending().clone()?;
             }
             Ok(())
@@ -626,7 +626,7 @@ impl HeySquare {
         ], Some(validate));
         let (title, submit) = if party.is_some() {("Add Square", "Select")} else {("New Square", "Add")};
         Activity::form(
-            vec![(title.into(), vec![Item::Edit(input, Value::String(String::new()))])], submit,
+            vec![(title.into(), vec![Item::Edit(input, Value::Text(String::new()))])], submit,
             move |ctx, values| {
                 let name = HeySquare::member_name(ctx, party.as_ref(), &values[0])?;
                 Profile::get(ctx, name);
@@ -639,7 +639,7 @@ impl HeySquare {
     }
 
     fn member_name(ctx: &Context, party: Option<&Instance<Party>>, value: &Value) -> Result<Name, String> {
-        let Value::String(input) = value else {return Err("Enter an AirName.".into());};
+        let Value::Text(input) = value else {return Err("Enter an AirName.".into());};
         let name = input.trim().parse().map_err(|_| "Enter a valid AirName.")?;
         HeySquare::validate_member(ctx, party, name)?;
         Ok(name)
@@ -759,7 +759,7 @@ impl HeySquare {
             "Link to device", vec![Get::scan_qr("", None)],
             Some("Scan the Link to device code shown in My Profile on your other device.".into()),
             |ctx, values| {
-                let Value::String(code) = &values[0] else {
+                let Value::Text(code) = &values[0] else {
                     return Err("Scan a valid Link to device QR code.".into());
                 };
                 link::DeviceLink::receive(ctx, code, HeySquare::name())?;
