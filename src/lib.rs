@@ -1,259 +1,770 @@
-use chk::{App, Assets, ChkTheme, Color, Context, Icons, Invitations, RootInfo, Theme};
-use pelican_ui::components::AspectRatioImage;
-use pelican_ui::interface::general::Interface;
-use pelican_ui::interface::navigation::Navigator;
-use prism::drawable::{Component, Drawable, Instruction, Item, LayoutTree, Rect, Svg};
-use prism::events::{DynEvent, ListenCallback, ListenFuture};
-use prism::hardware::Image;
-use ptsd::layout::{Column, Offset, Padding, Size};
+use chrono::{DateTime, Local, Utc};
+use pelican_chk::{
+    chk::{
+        *, media::Media, messages::ChatRoom,
+        profile::{Block, Profile, ProfileAction, ProfileVisibility, PublicProfile},
+    },
+    include_dir,
+};
 
-mod squares;
-use squares::{Invitation, Square};
-mod gallery;
-mod profile;
-mod ui;
-use ui::HeySquare;
+use std::{io::Cursor, rc::Rc};
 
-ramp::run!(chk::Application<HeySquare>);
+mod air;
+use self::air::{Invitation, JoinRequest, JoinStatus, Party, PartyAction};
+
+pelican_chk::run!(HeySquare);
+
+#[derive(Default)]
+pub struct HeySquare;
 
 impl App for HeySquare {
-    type DesignSystem = chk::PelicanUi;
-    type Invitation = Invitation;
-
     fn name() -> String {"Hey, Square!".into()}
 
-    fn new(ctx: &mut Context) -> HeySquare {
-        chk::profiles::PublicProfile::me(ctx);
-        Square::start(&ctx.air);
-        HeySquare
+    fn appearance() -> Appearance {Appearance::Dark(Color::from_hex("#FC2664", 255))}
+
+    fn roots(&self, ctx: &Context) -> Vec<Root> {
+        HeySquare::initialize_profile(ctx);
+        Party::start(&ctx.air());
+        vec![
+            Root::general("Parties", "megaphone", false, HeySquare::home(ctx)),
+            Root::general("Squares", "group", false, HeySquare::squares(ctx)),
+            Root::identity("Profile", ctx.air().me(), false, HeySquare::profile_root(ctx)),
+        ]
     }
 
-    fn roots(&self, ctx: &mut Context, theme: &Theme, _: Option<&Invitations<Invitation>>) -> Vec<RootInfo> {
-        HeySquare::navigation(ctx, theme)
-    }
-
-    fn theme(&self) -> ChkTheme {ChkTheme::Dark(Color::from_hex("#FC2664", 255))}
-
-    fn assets(&self) -> Assets {
-        Assets::new(vec![include_dir::include_dir!("$CARGO_MANIFEST_DIR/resources")])
-    }
-
-    fn invitations(&self, _: &mut Context) -> Option<Invitations<Invitation>> {
-        Some(Invitations::new(
-            |invitation: Invitation| invitation.url(), Invitation::parse,
-            |_, invitation| HeySquare::open_invitation(invitation),
-        ))
-    }
-
-    fn build(self, ctx: &mut Context) -> Box<dyn Drawable> {
-        let theme = self.theme().build::<chk::PelicanUi>(self.assets());
-        if let Some(key) = option_env!("GIPHY_API_KEY").filter(|key| !key.trim().is_empty()) {
-            theme.configure_gifs(key);
-        }
-        let invitations = self.invitations(ctx).unwrap();
-        invitations.attach(ctx);
-        let roots = self.roots(ctx, &theme, Some(&invitations));
-        let mut interface = theme.interface(ctx, roots, None);
-        let image = theme.image("brand/wordmark").unwrap();
-        let (width, height) = image.dimensions;
-        // Reserve the PNG's aspect ratio in Pelican's SVG-only navigation slot.
-        let source = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\"/>"
-        );
-        let wordmark = Svg::read(source.as_bytes()).unwrap();
-        let native = interface.downcast_mut::<Interface>().unwrap();
-        let mut children = native.children_mut();
-        let navigation = children[0].downcast_mut::<ptsd::interfaces::Interface>().unwrap();
-        if let ptsd::interfaces::Interface::Desktop {navigator: Some(navigator), ..} = navigation {
-            let navigator = navigator.inner().as_mut().as_any_mut()
-                .downcast_mut::<Navigator>().unwrap();
-            let Navigator::Desktop {layout, brandmark, ..} = navigator else {unreachable!()};
-            *brandmark = AspectRatioImage::svg(wordmark.clone(), 180.0);
-            let width = Size::custom(|widths| (widths[0].0.max(widths[1].0), 232.0));
-            *layout = Column::new(
-                32.0, Offset::Center, width, Padding(0.0, 32.0, 0.0, 32.0), None,
-            );
-        }
-        let interface = chk::FormHost::new(interface, theme.clone());
-        let interface = chk::InvitationLinks::new(interface, theme.clone(), invitations);
-        Box::new(BrandArtwork::new(Box::new(interface), &theme, wordmark))
+    fn open_link(&self, url: &str) -> Option<Action> {
+        Invitation::parse(url)?;
+        let url = url.to_string();
+        Some(Action::run("Join party", move |ctx| {
+            HeySquare::join(ctx, &[Value::String(url.clone())])
+        }))
     }
 }
 
-#[derive(Debug, Clone)]
-struct BrandArtwork {
-    inner: Box<dyn Drawable>,
-    images: Vec<(Svg, Image)>,
-    icons: Vec<(Svg, Svg)>,
-}
-
-impl BrandArtwork {
-    fn new(inner: Box<dyn Drawable>, theme: &Theme, wordmark: Svg) -> BrandArtwork {
-        let brand = theme.downcast_ref::<chk::PelicanUi>().unwrap().native_theme().brand();
-        BrandArtwork {inner, images: vec![
-            (wordmark, theme.image("brand/wordmark").unwrap()),
-            (brand.app_icon.clone(), theme.image("brand/app_icon").unwrap()),
-        ], icons: BrandArtwork::icons(theme)}
+impl HeySquare {
+    pub fn home(ctx: &Context) -> Activity {
+        let placeholder = HeySquare::party_placeholder();
+        Activity::view(
+            Some(Action::open("Join", "link", HeySquare::join_form())),
+            Some(Action::run("Create", |ctx| {
+                Ok(Outcome::Open(HeySquare::album(ctx, Party::create(&ctx.air()).id())))
+            })),
+            Some(vec![ctx.air().instances::<Party>().watch_all()]),
+            move |ctx| {
+                let me = ctx.air().me();
+                let mut parties = ctx.air().instances::<Party>().list().into_values()
+                    .filter(|party| party.pending().members.contains(&me)).collect::<Vec<_>>();
+                parties.sort_by_key(|party| std::cmp::Reverse(party.pending().created_at));
+                let rows = parties.into_iter().map(|party| {
+                    let data = party.pending();
+                    let id = party.id();
+                    ListItem {
+                        id,
+                        title: data.title.clone(),
+                        subtitle: Some(match data.photos.len() {
+                            1 => "1 photo".into(),
+                            count => format!("{count} photos"),
+                        }),
+                        secondary: None,
+                        visual: Some(Visual::Image(HeySquare::party_avatar(&data, &placeholder))),
+                        badge: false,
+                        flair: None,
+                        action: Some(Action::run("Open", move |ctx| {
+                            Ok(Outcome::Open(HeySquare::album(ctx, id)))
+                        })),
+                    }
+                }).collect();
+                ("Parties".into(), None, vec![Display::list(rows,
+                    Some("You are not in any parties.\nGet started by joining or creating one.".into()))])
+            },
+        )
     }
 
-    fn icons(theme: &Theme) -> Vec<(Svg, Svg)> {
-        let native = theme.downcast_ref::<chk::PelicanUi>().unwrap().native_theme();
-        [
-            (Icons::Group, concat!(
-                "<path d='M3.6 20.4 7.4 10.2q.3-.8.9-.2l6.2 6q.7.7-.2 1L4.4 21.1",
-                "q-1.2.5-.8-.7ZM5.8 15l3.7 3.7M11.7 10.9q4.7-1.4 4.1-5.8",
-                "M10 7.4l.2-3.1m6 9.4 4.6.7'/>",
-                "<path d='m18.1 3.2 2.5.6-.5 2.5-2.5-.6.5-2.5Z'/>",
-            )),
-            (Icons::Profile, concat!(
-                "<path d='m5.3 4.2 12-1q2.4-.2 2.6 2.3l.9 12q.2 2.3-2.3 2.5l-12 1",
-                "q-2.4.2-2.6-2.3L3 6.7q-.2-2.3 2.3-2.5Z'/>",
-                "<path d='m8.1 9.2.1.4m7-.9.1.4M8.3 14q3.8 4 7.4-.7'/>",
-            )),
-            (Icons::Messages, concat!(
-                "<path d='m5 4 13-.7q2.5-.1 2.6 2.4l.4 9.1q.1 2.4-2.3 2.6l-7.8.5",
-                "-5.3 3 .3-3.3Q3 17.4 2.9 15L2.5 6.6Q2.4 4.2 5 4Z'/>",
-                "<path d='m7 9 10-.5M7.2 13l6.6-.4'/>",
-            )),
-            (Icons::Info, concat!(
-                "<path d='m5.5 3.8 12.1.8q2.4.1 2.2 2.5l-.6 11q-.1 2.4-2.6 2.2l-11-.5",
-                "q-2.3-.1-2.2-2.6L3.1 6q.1-2.4 2.4-2.2Z'/>",
-                "<path d='m11.7 7.6.1.2m-1 4 1.7-.1-.5 4.4m-1.7.2 3.3-.2'/>",
-            )),
-            (Icons::Camera, concat!(
-                "<path d='m4.4 7.3 3.4-.2 1.4-3 6-.3 1.6 2.8 2.8-.1q2-.1 2.1 2l.3 9",
-                "q.1 2.1-2 2.2l-15 .6q-2 .1-2.1-2L2.4 9.5q-.1-2.1 2-2.2Z'/>",
-                "<path d='M15.8 12.9q.2 3.9-3.6 4.1-3.7.1-3.9-3.6-.2-3.8 3.6-4 3.7-.2 3.9 3.5Z'/>",
-            )),
-            (Icons::Photos, concat!(
-                "<path d='m7.7 3.6 11 .6q2 .1 1.9 2.2l-.6 11.2q-.1 2-2.2 1.9L6.7 19",
-                "q-2.1-.1-1.9-2.2l.6-11.2q.1-2.1 2.3-2ZM2.5 8l-.6 12.3 12.8.8'/>",
-                "<path d='m6 15 4-4.6 3.5 4 2.3-2.3 3.8 4.2'/><circle cx='15.5' cy='8.3' r='1.2'/>",
-            )),
-            (Icons::Send, concat!(
-                "<path d='m3.2 9.2 17-6q1-.4.7.7l-5.1 17q-.3.9-.9.1L11 13 3.2 10q-.9-.4 0-.8Z",
-                "M11 13l6-6'/>",
-            )),
-            (Icons::Copy, concat!(
-                "<path d='m8.2 3.1 10.2.5q2 .1 1.9 2l-.5 10.2q-.1 2-2.1 1.9l-10.1-.5",
-                "q-2-.1-1.9-2.1l.5-10q.1-2.1 2-2ZM3.1 7.2l-.5 12q-.1 1.7 1.6 1.8l10.7.5'/>",
-            )),
-            (Icons::Edit, concat!(
-                "<path d='m4.1 15.3 11.8-12q1.2-1.2 2.4 0l2.3 2.3q1.2 1.2-.1 2.4L8.8 19.8",
-                "l-6 .9 1.3-5.4ZM13.8 5.5l4.7 4.6M4.1 15.3l4.7 4.5'/>",
-            )),
-            (Icons::Leave, concat!(
-                "<path d='M12 4.2 5.6 3.5q-2-.2-2.1 1.9L3 18.4q-.1 2.1 2 2l6.5-.4",
-                "M8.5 12l12.4-.5m-4.4-4.1 4.4 4.1-4 4.6'/>",
-            )),
-            (Icons::Left, "<path d='m15.4 4.5-7.8 7.2 7 7.8'/>"),
-            (Icons::Forward, "<path d='m8.6 4.5 7.8 7.2-7 7.8'/>"),
-            (Icons::Close, "<path d='m5.4 5 13.2 14M18.2 5.3 5 18.5'/>"),
-            (Icons::Add, "<path d='m12.6 3.7-1.1 16.6M3.8 11.3l16.4 1.1'/>"),
-            (Icons::Check, "<path d='m4 12.6 5.2 5.5 10.9-12'/>"),
-            (Icons::Delete, concat!(
-                "<path d='m3.5 7 17-1M9 6.4l.4-3.2 5.4-.2.7 3M5.7 7l1.1 12",
-                "q.2 2 2.1 1.9l7-.4q2-.1 2.1-2.1l.5-11.8M10 10.6l.4 6.4m3.8-6.6-.1 6.4'/>",
-            )),
-            (Icons::Emoji, concat!(
-                "<path d='m5.7 3.7 12 .7q2.4.1 2.2 2.5l-.7 11q-.1 2.4-2.6 2.2l-11-.6",
-                "q-2.4-.1-2.2-2.5L3.3 6q.1-2.5 2.4-2.3Z'/>",
-                "<path d='m8.3 8.5.1.3m7 .2.1.3M7.5 13.2q4 5.1 8.3.5'/>",
-            )),
-            (Icons::Sticker, concat!(
-                "<path d='m5.4 3.9 12.4-.7q2.3-.1 2.4 2.2l.5 8.7-6.8 6.6-8.3.2",
-                "q-2.3.1-2.4-2.2L2.8 6.3q-.1-2.3 2.6-2.4Z",
-                "M13.9 20.7l-.1-4.4q-.1-2 2-2.1l4.9-.1M7.5 8.5l.1.2m5-.4.1.2'/>",
-            )),
-            (Icons::Gif, concat!(
-                "<path d='m4 4.7 15-.8q2-.1 2.1 2l.5 12q.1 2-2 2.1l-15 .7q-2 .1-2.1-2",
-                "L2 6.8q-.1-2 2-2.1Z'/><path stroke-width='1.5' d='M8.7 9.1H6v6h3v-3H7.5",
-                "m4.5-3v6m3-6v6m0-6h3m-3 3h2.5'/>",
-            )),
-            (Icons::QrCode, concat!(
-                "<path d='m3 3 6 .3-.3 6-6-.3.3-6Zm12.1.3 5.8-.3.3 6-5.8.3-.3-6Z",
-                "M3.1 15.1l6-.3.3 6-6 .3-.3-6Zm11.8-.6 3 .2-.1 3.2 3 .1.1 3m-6.7-3.3-.2 3.1'/>",
-            )),
-            (Icons::Capture, concat!(
-                "<path d='M12 2.4c5.6.2 9.6 4.2 9.4 9.8-.2 5.7-4.3 9.6-10 9.3",
-                "-5.5-.2-9.3-4.2-9-9.9.2-5.5 4.2-9.5 9.6-9.2Z'/>",
-                "<path fill='white' stroke='none' d='M12 6.4c3.4.1 5.7 2.5 5.5 5.8",
-                "-.1 3.3-2.5 5.6-5.8 5.4-3.2-.1-5.5-2.5-5.3-5.8.1-3.2 2.4-5.5 5.6-5.4Z'/>",
-            )),
-            (Icons::Paste, concat!(
-                "<path d='m8 5-3.2.1q-2 .1-1.9 2.1l.6 12q.1 2 2.1 1.9l12-.6",
-                "q2-.1 1.9-2.1l-.6-12q-.1-2-2.1-1.9L14 4.6m-6-2 6-.3.2 5-6 .3-.2-5Z",
-                "m0 9.5 7-.4M8.2 16l5-.3'/>",
-            )),
-            (Icons::DownArrow, "<path d='m4.5 9 7.2 7.1L19.5 9'/>"),
-            (Icons::Search, concat!(
-                "<path d='M17.1 10.2q.3 7-6.7 7.3-6.8.3-7.2-6.6-.3-7 6.5-7.3",
-                "7.1-.3 7.4 6.6Zm-1.8 6 5.3 5'/>",
-            )),
-            (Icons::Play, "<path d='m7 3.9 13 7.4q1.1.7 0 1.5L7.8 20q-1 .6-1.1-.6L6 4.6q0-1.3 1-.7Z'/>"),
-            (Icons::Block, concat!(
-                "<path d='M12 2.8c5.6.2 9.4 4.1 9.1 9.5-.2 5.5-4.3 9.2-9.7 8.9",
-                "-5.4-.2-9.1-4.2-8.8-9.6.3-5.3 4.1-9 9.4-8.8ZM5.5 5.7 18.4 18'/>",
-            )),
-            (Icons::Warning, concat!(
-                "<path d='M10.6 3.8q1.3-2.1 2.5.1l8.3 15q1 1.8-1.2 1.8L3.7 20",
-                "q-2.1-.1-1-1.9l7.9-14.3ZM12 8.2l-.2 5.2m.1 3.5.1.2'/>",
-            )),
-            (Icons::Error, concat!(
-                "<path d='m5.5 3.8 12.1.8q2.4.1 2.2 2.5l-.6 11q-.1 2.4-2.6 2.2l-11-.5",
-                "q-2.3-.1-2.2-2.6L3.1 6q.1-2.4 2.4-2.2ZM12 7.7l-.3 5.7m-.1 3.3.1.2'/>",
-            )),
-        ].into_iter().map(|(icon, body)| {
-            let source = format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='-2 -2 28 28'>\
-                <g fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' \
-                stroke-linejoin='round'>{body}</g></svg>"
-            );
-            (native.icons().get(icon), Svg::read(source.as_bytes()).unwrap())
-        }).collect()
+    pub fn squares(ctx: &Context) -> Activity {
+        Activity::view(
+            Some(Action::open("New Square", "add_user", HeySquare::new_square(ctx, None))),
+            None,
+            Some(vec![
+                ctx.air().instances::<Profile>().watch_all(),
+                ctx.air().instances::<PublicProfile>().watch_all(),
+                ctx.air().instances::<Block>().watch_all(),
+            ]),
+            |ctx| {
+                let contacts = Profile::contact_items(ctx, HeySquare::uploader_profile);
+                ("Squares".into(), None, vec![Display::list(HeySquare::square_rows(ctx, contacts),
+                    Some("No Squares yet.\nAdd a friend or join a party to get started.".into()))])
+            },
+        )
     }
-}
 
-impl Drawable for BrandArtwork {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-
-    fn draw(&self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) -> Vec<Instruction> {
-        let mut instructions = self.inner.draw(layout, offset, bound);
-        for instruction in &mut instructions {
-            let Item::Svg(shape, svg, tint) = &instruction.item else {continue;};
-            if let Some((_, icon)) = self.icons.iter().find(|(source, _)| source == svg) {
-                instruction.item = Item::Svg(*shape, icon.clone(), *tint);
-                continue;
-            }
-            let Some((_, image)) = self.images.iter().find(|(source, _)| source == svg) else {continue;};
-            // Pelican's brand slots accept SVGs; keep their layout and render the original PNGs.
-            let scale = (shape.width / image.dimensions.0 as f32)
-                .min(shape.height / image.dimensions.1 as f32);
-            let width = image.dimensions.0 as f32 * scale;
-            let height = image.dimensions.1 as f32 * scale;
-            instruction.offset.0 += (shape.width - width) / 2.0;
-            instruction.offset.1 += (shape.height - height) / 2.0;
-            let mut shape = *shape;
-            shape.width = width;
-            shape.height = height;
-            instruction.item = Item::Image(shape, image.clone(), None);
+    pub fn member(ctx: &Context, name: Name) -> ListItem {
+        ListItem {
+            id: Id::hash(&name),
+            title: HeySquare::display_name(ctx, name),
+            subtitle: None, secondary: None, visual: Some(Visual::Identity(name)),
+            badge: false, flair: None,
+            action: Some(Action::run("View profile", move |ctx| {
+                Ok(Outcome::Open(HeySquare::uploader_profile(ctx, name)))
+            })),
         }
-        instructions
     }
 
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
-        self.inner.event(ctx, layout, event);
-    }
-
-    fn changed(&mut self) -> ListenFuture<'_> {
-        Box::pin(async move {
-            let callback = self.inner.as_mut().changed().await;
-            Box::new(move |target: &mut dyn std::any::Any, ctx: &mut Context| {
-                let target = target.downcast_mut::<BrandArtwork>().unwrap();
-                callback(target.inner.as_mut().as_any_mut(), ctx);
-            }) as ListenCallback
+    pub fn invitation_validator() -> ValidateFn {
+        Rc::new(|value| {
+            let Value::String(link) = value else {return Err("Use a Party invitation.".into());};
+            Invitation::parse(link).map(|_| ())
+                .ok_or_else(|| "Use a Hey, Square! Party invitation.".into())
         })
+    }
+
+    pub fn join_form() -> Activity {
+        let scan = Activity::collect("Scan QR Code",
+            vec![Get::scan_qr("", Some(HeySquare::invitation_validator()))], None,
+            HeySquare::join);
+        Activity::form(vec![("Join a Party".into(), vec![Item::Edit(Get::string(
+            "Invitation", true,
+            vec![Action::Paste, Action::open("Scan QR Code", "qr_code", scan)],
+            Some(HeySquare::invitation_validator()),
+        ), Value::String(String::new()))])], "Join", HeySquare::join)
+    }
+
+    pub fn join(ctx: &Context, values: &[Value]) -> Result<Outcome, String> {
+        let Some(Value::String(link)) = values.first() else {
+            return Err("Use a Hey, Square! Party invitation.".into());
+        };
+        let invitation = Invitation::parse(link)
+            .ok_or_else(|| "Use a Hey, Square! Party invitation.".to_string())?;
+        let air = ctx.air();
+        if !air.instances::<Party>().list().get(&invitation.square)
+            .is_some_and(|party| party.pending().members.contains(&air.me())) {
+            invitation.join(&air);
+        }
+        Ok(Outcome::Open(HeySquare::album(ctx, invitation.square)))
+    }
+
+    pub fn party_info(ctx: &Context, party: Instance<Party>) -> Activity {
+        let placeholder = HeySquare::party_placeholder();
+        let default_photo = placeholder.clone();
+        let editing = party.clone();
+        let id = party.id();
+        let title = party.pending().title.clone();
+        Activity::view_and_edit(title, Some(vec![
+            ctx.air().instances::<Party>().watch_instances(vec![id]),
+            ctx.air().instances::<PublicProfile>().watch_all(),
+            ctx.air().instances::<JoinRequest>().watch_all(),
+        ]), move |ctx| {
+            let data = editing.pending();
+            if !data.members.contains(&ctx.air().me()) {
+                return (None, vec![Item::Display(Display::text("You are no longer in this party."))]);
+            }
+            let muted = editing.notifications_muted();
+            let (label, icon) = if muted {("Unmute party", "unmute")} else {("Mute party", "mute")};
+            let mut actions = vec![(icon, Action::open(
+                label, icon, HeySquare::mute_party(ctx, editing.clone(), muted, placeholder.clone()),
+            ))];
+            if HeySquare::can_leave(ctx, &editing) {
+                actions.push(("leave", Action::open("Leave party", "leave",
+                    HeySquare::leave_party(ctx, editing.clone(), placeholder.clone()))));
+            }
+            let adding = editing.clone();
+            let mut invites = vec![("add", Action::run("Add Member", move |ctx| {
+                if !adding.pending().members.contains(&ctx.air().me()) {
+                    return Err("You are no longer in this party.".into());
+                }
+                Ok(Outcome::Push(HeySquare::add_member(ctx, adding.clone())))
+            }))];
+            let invitation = Invitation {inviter: ctx.air().me(), square: id, token: data.invite_token};
+            if invitation.publication(&ctx.air()).confirmed()
+                .is_some_and(|request| request.status == JoinStatus::Ready) {
+                let sharing = editing.clone();
+                invites.push(("qr_code", Action::run("Show QR Code", move |ctx| {
+                    if !sharing.pending().members.contains(&ctx.air().me()) {
+                        return Err("You are no longer in this party.".into());
+                    }
+                    Ok(Outcome::Push(HeySquare::invite(ctx, sharing.clone())))
+                })));
+            }
+            let members = data.members.iter().map(|name| HeySquare::member(ctx, *name)).collect();
+            let photo = HeySquare::party_avatar(&data, &placeholder);
+            (None, vec![
+                Item::Edit(Get::avatar("Party photo", "group", None), Some(photo).into()),
+                Item::Display(Display::actions(actions)),
+                Item::Edit(Get::string("Party name", true, vec![], Some(Rc::new(|value| {
+                    if let Value::String(name) = value && name.trim().chars().count() > 80 {
+                        return Err("Use 80 characters or fewer.".into());
+                    }
+                    Ok(())
+                }))), data.title.clone().into()),
+                Item::Display(Display::data_list("Members", "", members, invites)),
+            ])
+        }, move |ctx, values| {
+            let saved = party.pending();
+            if !saved.members.contains(&ctx.air().me()) {
+                return Err("You are no longer in this party.".into());
+            }
+            if let Some(Value::Data(value)) = values.first() {
+                let photo = match value {
+                    Some(Data::Image(image)) if image != &default_photo => Some(image),
+                    Some(Data::Image(_)) | None => None,
+                    _ => return Err("Choose a party photo.".into()),
+                };
+                if photo != saved.photo.as_ref().and_then(Media::image).as_ref() {
+                    let photo = photo.map(|image| Media::new(Data::Image(image.clone())));
+                    party.clone().send(PartyAction::SetPhoto(photo)).pending().clone()?;
+                }
+            }
+            if let Some(Value::String(title)) = values.get(1) && title.trim() != saved.title {
+                party.clone().send(PartyAction::Rename(title.clone())).pending().clone()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_member(ctx: &Context, party: Instance<Party>) -> Activity {
+        let contacts = Profile::selectable_contacts(ctx, &party.pending().members);
+        let member = Get::select("Squares", HeySquare::square_rows(ctx, contacts), 1..=1, vec![
+            Action::open("Add Square", "add_user", HeySquare::new_square(ctx, Some(party.clone()))),
+        ]);
+        Activity::form(
+            vec![("Add Member".into(), vec![Item::Edit(member, Value::Select(vec![]))])], "Add",
+            move |ctx, values| {
+                let Some(name) = Profile::selected(ctx, values[0].select()).pop() else {
+                    return Err("Choose a Square to add.".into());
+                };
+                HeySquare::validate_member(ctx, Some(&party), name)?;
+                party.clone().send(PartyAction::AddMember(name)).pending().clone()?;
+                party.share(name);
+                Ok(Outcome::None)
+            },
+        )
+    }
+
+    pub fn invite(ctx: &Context, party: Instance<Party>) -> Activity {
+        let data = party.pending();
+        let link = Party::invitation(&ctx.air(), &party).url(&data.title);
+        let title = data.title.clone();
+        Activity::view(Some(Action::share_text(link.clone())), None, None,
+            move |_| (title.clone(), None, vec![Display::qr_code(link.clone(), "")]))
+    }
+
+    pub fn can_leave(ctx: &Context, party: &Instance<Party>) -> bool {
+        let me = ctx.air().me();
+        party.pending().members.contains(&me)
+            && !ctx.air().instances::<JoinRequest>().list().into_values().any(|request| {
+                let data = request.pending();
+                data.applicant == me && data.inviter != me && data.square == party.id()
+                    && request.confirmed().is_none_or(|data| data.status == JoinStatus::Pending)
+            })
+    }
+
+    pub fn mute_party(ctx: &Context, party: Instance<Party>, muted: bool, placeholder: Image) -> Activity {
+        let (label, icon, tone) = match muted {
+            true => ("Unmute", "unmute", Tone::Success),
+            false => ("Mute", "mute", Tone::Danger),
+        };
+        let updating = party.clone();
+        Activity::view(Some(Action::run(label, move |ctx| {
+            if !updating.pending().members.contains(&ctx.air().me()) {
+                return Err("You are no longer in this party.".into());
+            }
+            updating.notify(muted);
+            let rooms = Party::rooms(&ctx.air());
+            for photo in &updating.pending().photos {
+                if let Some(room) = rooms.get(&photo.room_key(updating.id())) {room.notify(muted);}
+            }
+            Ok(Outcome::Back(1))
+        })), Some(Action::Cancel), Some(vec![ctx.air().instances::<Party>().watch_instances(vec![party.id()])]),
+            move |_| {
+                let data = party.pending();
+                (format!("{label} {}", data.title), None, vec![
+                    Display::avatar(
+                        Some(HeySquare::party_avatar(&data, &placeholder)), "group", Some((icon, tone)),
+                    ),
+                    Display::text(format!("Are you sure you want to {icon} {}?", data.title)),
+                ])
+            })
+    }
+
+    pub fn leave_party(ctx: &Context, party: Instance<Party>, placeholder: Image) -> Activity {
+        let leaving = party.clone();
+        Activity::view(Some(Action::run("Leave", move |ctx| {
+            if !HeySquare::can_leave(ctx, &leaving) {
+                return Err("This party is not ready to leave yet.".into());
+            }
+            leaving.clone().send(PartyAction::Leave).pending().clone()?;
+            leaving.notify(false);
+            let rooms = Party::rooms(&ctx.air());
+            for photo in &leaving.pending().photos {
+                if let Some(room) = rooms.get(&photo.room_key(leaving.id())) {
+                    let chat = room.pending().clone();
+                    chat.leave(ctx);
+                }
+            }
+            Ok(Outcome::Back(3))
+        })), Some(Action::Cancel), Some(vec![ctx.air().instances::<Party>().watch_instances(vec![party.id()])]),
+            move |_| {
+                let data = party.pending();
+                ("Leave party".into(), None, vec![
+                    Display::avatar(
+                        Some(HeySquare::party_avatar(&data, &placeholder)), "group", Some(("leave", Tone::Danger)),
+                    ),
+                    Display::text(format!("Are you sure you want to leave {}?", data.title)),
+                ])
+            })
+    }
+
+    pub fn album(ctx: &Context, party_id: Id) -> Activity {
+        Activity::view(
+            Some(Action::run_async("Upload", move |ctx| async move {
+                let air = ctx.air();
+                let Some(mut party) = air.instances::<Party>().list().remove(&party_id) else {
+                    return Ok(Outcome::None);
+                };
+                if !party.pending().members.contains(&air.me()) {
+                    return Err("You are no longer in this party.".into());
+                }
+                let Ok(image) = ctx.hardware.pick::<Image>().get().await else {
+                    return Ok(Outcome::None);
+                };
+                if ctx.air().me() != air.me() {return Ok(Outcome::None);}
+                Party::share_photo(&air, &mut party, Media::new(Data::Image(image)))?;
+                Ok(Outcome::None)
+            })),
+            Some(Action::run("Capture", move |ctx| {
+                let Some(party) = ctx.air().instances::<Party>().list().remove(&party_id) else {
+                    return Ok(Outcome::None);
+                };
+                if !party.pending().members.contains(&ctx.air().me()) {
+                    return Err("You are no longer in this party.".into());
+                }
+                Ok(Outcome::Push(HeySquare::capture(party)))
+            })),
+            Some(vec![
+                ctx.air().instances::<Party>().watch_instances(vec![party_id]),
+                ctx.air().instances::<JoinRequest>().watch(move |request| request.square == party_id),
+            ]),
+            move |ctx| {
+                let air = ctx.air();
+                let Some(party) = air.instances::<Party>().list().remove(&party_id) else {
+                    let invalid = air.instances::<JoinRequest>().list().into_values().any(|request| {
+                        let request = request.pending();
+                        request.square == party_id && request.applicant == air.me()
+                            && request.status == JoinStatus::Invalid
+                    });
+                    return ("Party".into(), None, if invalid {
+                        vec![Display::text("This invitation is no longer available. Ask for a new join link.")]
+                    } else {vec![]});
+                };
+                let data = party.pending();
+                if !data.members.contains(&air.me()) {
+                    let joining = air.instances::<JoinRequest>().list().into_values().any(|request| {
+                        let request = request.pending();
+                        request.square == party_id && request.applicant == air.me()
+                            && request.status == JoinStatus::Pending
+                    });
+                    if joining {return (data.title.clone(), None, vec![]);}
+                    return (data.title.clone(), None, vec![Display::text("You are no longer in this party.")]);
+                }
+                let info = party.clone();
+                let utility = Some(("info".into(), Action::run("Party info", move |ctx| {
+                    Ok(Outcome::Push(HeySquare::party_info(ctx, info.clone())))
+                }), false));
+                if data.photos.is_empty() {
+                    return (data.title.clone(), utility, vec![Display::list(
+                        vec![], Some("No photos yet.\nUpload or capture a photo to get started.".into()),
+                    )]);
+                }
+                let photos = data.photos.iter().rev().map(|photo| {
+                    let Some(image) = photo.photo.image() else {
+                        return Display::text("This photo is unavailable.");
+                    };
+                    let id = photo.id;
+                    let party = party.clone();
+                    Display::photo_action(image, Action::run("View photo", move |ctx| {
+                        Ok(Outcome::Push(HeySquare::photo_view(ctx, party.clone(), id)))
+                    }))
+                }).collect();
+                (data.title.clone(), utility, photos)
+            },
+        )
+    }
+
+    pub fn photo_view(ctx: &Context, party: Instance<Party>, id: Id) -> Activity {
+        Activity::view(
+            None, None,
+            Some(vec![ctx.air().instances::<Party>().watch_instances(vec![party.id()])]),
+            move |ctx| {
+                let data = party.pending();
+                if !data.members.contains(&ctx.air().me()) {
+                    return ("Photo".into(), None, vec![Display::text("You are no longer in this party.")]);
+                }
+                let Some(photo) = data.photos.iter().find(|photo| photo.id == id) else {
+                    return ("Photo".into(), None, vec![Display::text("This photo was deleted.")]);
+                };
+                let comments = party.clone();
+                let key = photo.room_key(party.id());
+                let utility = Some(("messages".into(), Action::run("Comments", move |ctx| {
+                    let air = ctx.air();
+                    let data = comments.pending();
+                    if !data.members.contains(&air.me()) {
+                        return Err("You are no longer in this party.".into());
+                    }
+                    if !data.photos.iter().any(|p| p.id == id && p.chat_room == key.0) {
+                        return Err("This photo was deleted.".into());
+                    }
+                    let room = Party::rooms(&air).remove(&key)
+                        .ok_or("Comments are still syncing. Try again shortly.")?;
+                    Ok(Outcome::Push(HeySquare::comments(ctx, comments.clone(), id, room.id())))
+                }), false));
+                ("Photo".into(), utility, vec![photo.photo.image().map(Display::photo)
+                    .unwrap_or_else(|| Display::text("This photo is unavailable."))])
+            },
+        )
+    }
+
+    pub fn photo_info(ctx: &Context, party: Instance<Party>, id: Id) -> Activity {
+        Activity::view(
+            None, None,
+            Some(vec![
+                ctx.air().instances::<Party>().watch_instances(vec![party.id()]),
+                ctx.air().instances::<PublicProfile>().watch_all(),
+            ]),
+            move |ctx| {
+                let data = party.pending();
+                if !data.members.contains(&ctx.air().me()) {
+                    return ("Photo info".into(), None, vec![Display::text("You are no longer in this party.")]);
+                }
+                let Some(photo) = data.photos.iter().find(|photo| photo.id == id) else {
+                    return ("Photo info".into(), None, vec![Display::text("This photo was deleted.")]);
+                };
+                let (author, uploaded_at) = photo.uploaded;
+                let mut actions = photo.photo.image().map(|image| ("send", Action::share_image(image)))
+                    .into_iter().collect::<Vec<_>>();
+                if author == ctx.air().me() {
+                    let party = party.clone();
+                    let key = photo.room_key(party.id());
+                    actions.push(("delete", Action::run("Delete for everyone", move |ctx| {
+                        party.clone().send(PartyAction::DeletePhoto(id)).pending().clone()?;
+                        if let Some(room) = Party::rooms(&ctx.air()).get(&key) {room.notify(false);}
+                        Ok(Outcome::Back(3))
+                    })));
+                }
+                actions.push(("profile", Action::run("View profile", move |ctx| {
+                    Ok(Outcome::Push(HeySquare::uploader_profile(ctx, author)))
+                })));
+                let values = vec![
+                    ("Uploader".into(), HeySquare::display_name(ctx, author)),
+                    ("Date uploaded".into(), HeySquare::date(uploaded_at)),
+                ];
+                ("Photo info".into(), None, vec![Display::table("Info", values, actions)])
+            },
+        )
+    }
+
+    pub fn comments(ctx: &Context, party: Instance<Party>, id: Id, room_id: Id) -> Activity {
+        let room = ChatRoom::get(ctx, room_id);
+        let root = room.previous.first().copied().unwrap_or(room_id);
+        if !room.is_accepted(ctx) {
+            room.respond(ctx, true);
+            if party.notifications_muted() {room.instance(ctx).notify(false);}
+        }
+        room.mark_read(ctx);
+        let info = party.clone();
+        Activity::view_and_input(
+            "Comments",
+            move |_| {
+                let info = info.clone();
+                let utility = Some(("info".into(), Action::run("Photo info", move |ctx| {
+                    Ok(Outcome::Push(HeySquare::photo_info(ctx, info.clone(), id)))
+                }), false));
+                (utility, vec![Display::messages(
+                    room_id, MessageType::Channel, None, None, Some(Rc::new(move |ctx, message| {
+                        Action::open("Message", "info", Activity::view(
+                            None, None, Some(vec![ctx.air().instances::<ChatRoom>().watch_all()]),
+                            move |ctx| {
+                                let room = ChatRoom::get(ctx, room_id);
+                                ("Message".into(), None, vec![
+                                    Display::messages(room_id, MessageType::Channel,
+                                        Some(vec![message.id]), None, None),
+                                    Display::table("Info", room.message_info(ctx, &message), vec![]),
+                                ])
+                            },
+                        ))
+                    })),
+                )])
+            },
+            "Message", vec![Action::PickImage, Action::TakePhoto, Action::PickVideo, Action::PickGif],
+            move |ctx, value| {
+                let data = party.pending();
+                if !data.members.contains(&ctx.air().me()) {
+                    return Err("You are no longer in this party.".into());
+                }
+                if !data.photos.iter().any(|photo| photo.id == id && photo.chat_room == root) {
+                    return Err("This photo was deleted.".into());
+                }
+                let room = ChatRoom::get(ctx, room_id);
+                if room.members.iter().any(|name| !data.members.contains(name)) {
+                    return Err("Party membership is still syncing. Try again shortly.".into());
+                }
+                room.send_message(ctx, value)
+            },
+        )
+    }
+
+    pub fn initialize_profile(ctx: &Context) {
+        if ctx.accounts.visibility() != ProfileVisibility::Public {return;}
+        let air = ctx.air();
+        if air.instances::<PublicProfile>().list().into_values()
+            .any(|profile| profile.pending().name == air.me()) {return;}
+        HeySquare::assign_character(&air);
+    }
+
+    pub fn profile_root(ctx: &Context) -> Activity {
+        Activity::view_and_edit(
+            "My Profile",
+            Some(vec![HeySquare::watch_profile(&ctx.air(), ctx.accounts.visibility())]),
+            |ctx| {
+                let profile = Profile::me(ctx);
+                let airname = profile.name.to_string();
+                let utility = Some((
+                    "accounts".into(),
+                    Action::run("Profiles", |ctx| Ok(Outcome::Open(HeySquare::profiles_picker(ctx)))),
+                    ctx.accounts.has_other_unread(ctx),
+                ));
+                (utility, vec![
+                    Item::Edit(
+                        Get::avatar("Avatar", "profile", Some("artwork/profiles")),
+                        profile.avatar_image().into(),
+                    ),
+                    Item::Edit(Get::string("Username", true, Vec::new(), None), profile.username.into()),
+                    Item::Edit(Get::string("About me", false, Vec::new(), None), profile.about.into()),
+                    Item::Display(Display::data("AirName", airname.clone(), vec![
+                        ("copy", Action::copy_text(airname.clone())),
+                        ("qr_code", Action::open("Display QR code", "qr_code",
+                            HeySquare::share_qr(profile.name))),
+                        ("send", Action::share_text(airname)),
+                        ("link", Action::run("Link to device", |ctx| {
+                            let code = link::DeviceLink::offer(ctx, HeySquare::name());
+                            Ok(Outcome::Open(Activity::view(None, None, None, move |_| (
+                                "Link to device".into(), None,
+                                vec![Display::qr_code(code.clone(), "Scan to link your profile.")],
+                            ))))
+                        })),
+                    ])),
+                ])
+            },
+            |ctx, values| Profile::save(ctx, ctx.air().me(), values),
+        )
+    }
+
+    pub fn display_name(ctx: &Context, name: Name) -> String {
+        let air = ctx.air();
+        if name == air.me() {return format!("{} (You)", Profile::me(ctx).username);}
+        PublicProfile::lookup(&air, name)
+            .map(|profile| profile.pending().username.clone())
+            .unwrap_or_else(|| Profile::short_name(name))
+    }
+
+    pub fn uploader_profile(ctx: &Context, name: Name) -> Activity {
+        if name == ctx.air().me() {return HeySquare::profile_root(ctx);}
+        Activity::view(
+            None, None,
+            Some(vec![ctx.air().instances::<PublicProfile>()
+                .watch(move |profile| profile.name == name)]),
+            move |ctx| {
+                let profile = PublicProfile::lookup(&ctx.air(), name)
+                    .map(|profile| profile.pending().clone());
+                let title = profile.as_ref().map(|profile| profile.username.clone())
+                    .unwrap_or_else(|| Profile::short_name(name));
+                let avatar = profile.as_ref().and_then(|profile| profile.avatar.as_ref())
+                    .and_then(Media::image);
+                let about = profile.as_ref().map_or("", |profile| profile.about.as_str());
+                let airname = name.to_string();
+                (title, None, vec![
+                    Display::avatar(avatar, "profile", None),
+                    Display::data("About me", if about.is_empty() {"No bio yet."} else {about}, vec![]),
+                    Display::data("AirName", airname.clone(), vec![
+                        ("copy", Action::copy_text(airname)),
+                        ("qr_code", Action::open("Display QR code", "qr_code", HeySquare::share_qr(name))),
+                    ]),
+                ])
+            },
+        )
+    }
+
+    fn party_placeholder() -> Image {
+        Image::read(Cursor::new(include_bytes!("../resources/artwork/party-placeholder.png"))).unwrap()
+    }
+
+    fn party_avatar(party: &Party, placeholder: &Image) -> Image {
+        party.photo.as_ref().and_then(Media::image).unwrap_or_else(|| placeholder.clone())
+    }
+
+    fn square_rows(ctx: &Context, mut contacts: Vec<ListItem>) -> Vec<ListItem> {
+        for contact in &mut contacts {
+            if let Some(Visual::Identity(name)) = &contact.visual && !Profile::is_public(ctx, *name) {
+                contact.title = Profile::short_name(*name);
+                contact.subtitle = None;
+            }
+        }
+        contacts.sort_by_cached_key(|row| (row.title.to_lowercase(), row.id));
+        contacts
+    }
+
+    fn new_square(ctx: &Context, party: Option<Instance<Party>>) -> Activity {
+        let checking = party.clone();
+        let account = ctx.clone();
+        let validate: ValidateFn = Rc::new(move |value| {
+            HeySquare::member_name(&account, checking.as_ref(), value).map(|_| ())
+        });
+        let scan = Activity::collect(
+            "Scan AirName", vec![Get::scan_qr("", Some(validate.clone()))], None,
+            |_, _| Ok(Outcome::None),
+        );
+        let input = Get::string("AirName", true, vec![
+            Action::Paste, Action::open("Scan QR Code", "qr_code", scan),
+        ], Some(validate));
+        let (title, submit) = if party.is_some() {("Add Square", "Select")} else {("New Square", "Add")};
+        Activity::form(
+            vec![(title.into(), vec![Item::Edit(input, Value::String(String::new()))])], submit,
+            move |ctx, values| {
+                let name = HeySquare::member_name(ctx, party.as_ref(), &values[0])?;
+                Profile::get(ctx, name);
+                if party.is_some() {
+                    return Ok(Outcome::Select(HeySquare::member(ctx, name)));
+                }
+                Ok(Outcome::Open(HeySquare::uploader_profile(ctx, name)))
+            },
+        )
+    }
+
+    fn member_name(ctx: &Context, party: Option<&Instance<Party>>, value: &Value) -> Result<Name, String> {
+        let Value::String(input) = value else {return Err("Enter an AirName.".into());};
+        let name = input.trim().parse().map_err(|_| "Enter a valid AirName.")?;
+        HeySquare::validate_member(ctx, party, name)?;
+        Ok(name)
+    }
+
+    fn validate_member(ctx: &Context, party: Option<&Instance<Party>>, name: Name) -> Result<(), String> {
+        let air = ctx.air();
+        if let Some(party) = party {
+            let data = party.pending();
+            if !data.members.contains(&air.me()) {return Err("You are no longer in this party.".into());}
+            if data.members.contains(&name) {return Err("Already in this party.".into());}
+        }
+        Profile::validate_contact(ctx, name)?;
+        if Block::blocked(&air, air.me(), name) {
+            return Err("Unblock this person before adding them.".into());
+        }
+        Ok(())
+    }
+
+    fn capture(party: Instance<Party>) -> Activity {
+        Activity::view_and_input(
+            "Capture", |_| (None, vec![]), "Add a photo", vec![Action::TakePhoto],
+            move |ctx, value| {
+                let Value::Data(Some(Data::Image(image))) = value else {
+                    return Err("Choose or capture a photo.".into());
+                };
+                Party::share_photo(&ctx.air(), &mut party.clone(), Media::new(Data::Image(image.clone())))
+            },
+        )
+    }
+
+    fn date(timestamp: u64) -> String {
+        DateTime::<Utc>::from_timestamp_nanos(timestamp.try_into().unwrap())
+            .with_timezone(&Local).format("%b %-d, %Y").to_string()
+    }
+
+    fn assign_character(air: &Air) {
+        let assets = include_dir::include_dir!("$CARGO_MANIFEST_DIR/resources/artwork/profiles");
+        let characters = assets.files().filter(|file| {
+            file.path().extension().is_some_and(|extension| extension == "png")
+        }).collect::<Vec<_>>();
+        let index = u32::from_str_radix(&Id::random().to_string()[..8], 16).unwrap() as usize
+            % characters.len();
+        let image = Image::read(Cursor::new(characters[index].contents())).unwrap();
+        PublicProfile::own(air).send(ProfileAction::ChangeAvatar(Some(
+            Media::new(Data::Image(image)),
+        )));
+    }
+
+    fn watch_profile(air: &Air, visibility: ProfileVisibility) -> InstanceWatch {
+        match visibility {
+            ProfileVisibility::Public => air.instances::<PublicProfile>()
+                .watch_instances(vec![PublicProfile::own(air).id()]),
+            ProfileVisibility::Private => air.instances::<Profile>()
+                .watch_instances(vec![Profile::open(air, air.me()).id()]),
+        }
+    }
+
+    fn share_qr(name: Name) -> Activity {
+        Activity::view(None, None, None, move |_| ("Share AirName".into(), None, vec![
+            Display::qr_code(name.to_string(), "Scan to share this AirName."),
+        ]))
+    }
+
+    fn profiles_picker(ctx: &Context) -> Activity {
+        let instances = ctx.accounts.profiles().iter().flat_map(|account| {
+            let air = ctx.air_for(account);
+            [
+                HeySquare::watch_profile(&air, account.visibility),
+                air.instances::<ChatRoom>().watch_all(),
+            ]
+        }).collect();
+        Activity::view(
+            Some(Action::run("Create", |ctx| {
+                ctx.accounts.create(ctx, ProfileVisibility::Public);
+                HeySquare::assign_character(&ctx.air());
+                Ok(Outcome::None)
+            })),
+            Some(Action::open("Link", "link", HeySquare::scan_device_link())),
+            Some(instances),
+            |ctx| {
+                let profiles = ctx.accounts.profiles();
+                let mut items = ctx.accounts.profile_items(ctx);
+                for (index, item) in items.iter_mut().enumerate() {
+                    item.subtitle = Some(Profile::short_name(ctx.air_for(&profiles[index]).me()));
+                    if item.action.is_some() {
+                        item.action = Some(Action::open(
+                            "Switch profile", "profile", HeySquare::switch_profile(index),
+                        ));
+                    }
+                }
+                ("Profiles".into(), None, vec![Display::list(items, None)])
+            },
+        )
+    }
+
+    fn switch_profile(index: usize) -> Activity {
+        Activity::view(
+            Some(Action::run("Switch", move |ctx| {
+                ctx.accounts.switch(index, &ctx.hardware);
+                Ok(Outcome::None)
+            })),
+            Some(Action::Cancel), None,
+            move |ctx| {
+                let air = ctx.air_for(&ctx.accounts.profiles()[index]);
+                let profile = Profile::for_air(&air, air.me());
+                ("Switch profile".into(), None, vec![
+                    Display::avatar(profile.avatar_image(), "profile", Some(("change_user", Tone::Success))),
+                    Display::text(format!("Switch to {}", profile.username)),
+                ])
+            },
+        )
+    }
+
+    fn scan_device_link() -> Activity {
+        Activity::collect(
+            "Link to device", vec![Get::scan_qr("", None)],
+            Some("Scan the Link to device code shown in My Profile on your other device.".into()),
+            |ctx, values| {
+                let Value::String(code) = &values[0] else {
+                    return Err("Scan a valid Link to device QR code.".into());
+                };
+                link::DeviceLink::receive(ctx, code, HeySquare::name())?;
+                Ok(Outcome::None)
+            },
+        )
     }
 }

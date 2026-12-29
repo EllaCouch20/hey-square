@@ -1,26 +1,28 @@
 [package]
 name = "hey-square"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2024"
 default-run = "hey-square"
 description = "Hey, Square! — photo sharing with your people. Be there or be square."
 
 [dependencies]
-ramp = { package = "ramp2", path = "../ramp" }
-chk = { path = "../chk", features = ["pelican_ui"] }
-pelican_ui = { path = "../pelican_ui" }
-ptsd = { package = "ptsd2", path = "../ptsd" }
-prism = { package = "prism2", path = "../prism" }
-include_dir = "0.7.4"
+pelican-chk = { path = "../pelican-chk" }
+chrono = "0.4"
+futures = "0.3"
+percent-encoding = "2.3.2"
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1.16", features = ["v4"] }
 
 [patch.crates-io]
+air_server = { path = "../air_server" }
 maverick_os = { path = "../maverick_os" }
 prism2 = { path = "../prism" }
 ramp2 = { path = "../ramp" }
 ramp-winit = { path = "../winit" }
 wgpu_prism = { path = "../wgpu_prism" }
+
+[patch."https://github.com/ramp-stack/pelican_ui"]
+pelican_ui = { path = "../pelican_ui" }
 
 [lib]
 name = "main"
@@ -56,8 +58,9 @@ team = "RYYG6X8WK7"
 bundle_id = "org.ramp.hey-square"
 minimum_os = "17.0"
 info_plist = "ios/Info.plist"
+entitlements = "ios/HeySquare.entitlements"
 resources = ["ios/HeySquareLaunchScreen.storyboard", "ios/HeySquareLaunchWordmark.png"]
-build_number = "2"
+build_number = "5"
 
 [package.metadata.piston.macos]
 team = "RYYG6X8WK7"
@@ -70,3 +73,9 @@ identity = "023c8a09189d12e0755e224a9e8a6af15b21186758aef12e65b0231757dd3bdee0"
 
 [package.metadata.piston.notifications]
 enabled = false
+
+[package.metadata.piston.testflight]
+app_id = "6837790158"
+version = "0.1.0"
+build_number = "5"
+state = "complete"
